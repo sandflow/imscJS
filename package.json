@@ -74,7 +74,7 @@
         "globals": "17.14.0",
         "jszip": "3.10.1",
         "puppeteer": "^25.11.0",
-        "rollup": "4.63.1",
+        "rollup": "5.0.2",
         "sax": "1.6.1",
         "typescript": "5.9.3"
     }
