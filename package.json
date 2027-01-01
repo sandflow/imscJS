@@ -76,6 +76,6 @@
         "puppeteer": "^25.11.0",
         "rollup": "4.63.1",
         "sax": "1.6.1",
-        "typescript": "5.9.3"
+        "typescript": "7.1.2"
     }
 }
