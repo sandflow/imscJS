@@ -295,6 +295,9 @@ export function fromParser(xmlstring, errorHandler, metadataHandler, parser) {
 
                 doc = new TTElement();
 
+                /* Keep exact rates and offsets only while building this document. */
+                doc._rates = {};
+
                 doc.initFromNode(node, xmllangstack[0], errorHandler);
 
                 estack.unshift(doc);
@@ -653,6 +656,8 @@ export function fromParser(xmlstring, errorHandler, metadataHandler, parser) {
         resolveTiming(doc, doc.body, null, null);
     }
 
+    delete doc._rates;
+
     /* remove undefined spans in ruby containers */
 
     if (doc.body) {
@@ -688,7 +693,8 @@ function cleanRubyContainers(element) {
 
 }
 
-function resolveTiming(doc, element, prev_sibling, parent) {
+/* Return the exact end to the parent, including across sequential siblings. */
+function resolveTiming(doc, element, prev_sibling_end, parent) {
 
     /* are we in a seq container? */
 
@@ -696,17 +702,17 @@ function resolveTiming(doc, element, prev_sibling, parent) {
 
     /* determine implicit begin */
 
-    let implicit_begin = 0; /* default */
+    let implicit_begin = ZERO; /* default */
 
     if (parent) {
 
-        if (isinseq && prev_sibling) {
+        if (isinseq && prev_sibling_end !== null) {
 
             /*
              * if seq time container, offset from the previous sibling end
              */
 
-            implicit_begin = prev_sibling.end;
+            implicit_begin = prev_sibling_end;
 
         } else {
 
@@ -718,31 +724,29 @@ function resolveTiming(doc, element, prev_sibling, parent) {
 
     /* compute desired begin */
 
-    element.begin = element.explicit_begin ? element.explicit_begin + implicit_begin : implicit_begin;
+    element.begin = element.explicit_begin ? addTime(implicit_begin, element.explicit_begin) : implicit_begin;
 
     /* determine implicit end */
 
     let implicit_end = element.begin;
 
-    let s = null;
+    let child_end = null;
 
     if ("sets" in element) {
 
         for (let set_i = 0; set_i < element.sets.length; set_i++) {
 
-            resolveTiming(doc, element.sets[set_i], s, element);
+            child_end = resolveTiming(doc, element.sets[set_i], child_end, element);
 
             if (element.timeContainer === "seq") {
 
-                implicit_end = element.sets[set_i].end;
+                implicit_end = child_end;
 
             } else {
 
-                implicit_end = Math.max(implicit_end, element.sets[set_i].end);
+                implicit_end = selectTime(implicit_end, child_end, Math.max);
 
             }
-
-            s = element.sets[set_i];
 
         }
 
@@ -770,19 +774,17 @@ function resolveTiming(doc, element, prev_sibling, parent) {
 
         for (let content_i = 0; content_i < element.contents.length; content_i++) {
 
-            resolveTiming(doc, element.contents[content_i], s, element);
+            child_end = resolveTiming(doc, element.contents[content_i], child_end, element);
 
             if (element.timeContainer === "seq") {
 
-                implicit_end = element.contents[content_i].end;
+                implicit_end = child_end;
 
             } else {
 
-                implicit_end = Math.max(implicit_end, element.contents[content_i].end);
+                implicit_end = selectTime(implicit_end, child_end, Math.max);
 
             }
-
-            s = element.contents[content_i];
 
         }
 
@@ -791,28 +793,37 @@ function resolveTiming(doc, element, prev_sibling, parent) {
     /* determine desired end */
     /* it is never made really clear in SMIL that the explicit end is offset by the implicit begin */
 
+    let end;
+
     if (element.explicit_end !== null && element.explicit_dur !== null) {
 
-        element.end = Math.min(element.begin + element.explicit_dur, implicit_begin + element.explicit_end);
+        end = selectTime(addTime(element.begin, element.explicit_dur),
+            addTime(implicit_begin, element.explicit_end), Math.min);
 
     } else if (element.explicit_end === null && element.explicit_dur !== null) {
 
-        element.end = element.begin + element.explicit_dur;
+        end = addTime(element.begin, element.explicit_dur);
 
     } else if (element.explicit_end !== null && element.explicit_dur === null) {
 
-        element.end = implicit_begin + element.explicit_end;
+        end = addTime(implicit_begin, element.explicit_end);
 
     } else {
 
-        element.end = implicit_end;
+        end = implicit_end;
     }
+
+    /* Descendants have used the exact begin. Publish numbers for ISD lookup. */
+    element.begin = seconds(element.begin);
+    element.end = seconds(end);
 
     delete element.explicit_begin;
     delete element.explicit_dur;
     delete element.explicit_end;
 
     doc._registerEvent(element);
+
+    return end;
 
 }
 
@@ -854,11 +865,11 @@ export class TTElement {
 
         /* extract frame rate and tick rate */
 
-        const frtr = extractFrameAndTickRate(node, errorHandler);
+        const rates = this._rates || {};
+        extractFrameAndTickRate(node, errorHandler, rates);
 
-        this.effectiveFrameRate = frtr.effectiveFrameRate;
-
-        this.tickRate = frtr.tickRate;
+        this.effectiveFrameRate = seconds(rates.effectiveFrameRate);
+        this.tickRate = seconds(rates.tickRate);
 
         /* extract aspect ratio */
 
@@ -1711,9 +1722,9 @@ function extractCellResolution(node, errorHandler) {
 /**
  * @param {Node} node
  * @param {ErrorHandler} errorHandler
- * @returns {{ effectiveFrameRate: number, tickRate: number }}
+ * @param {Object} rates
  */
-function extractFrameAndTickRate(node, errorHandler) {
+function extractFrameAndTickRate(node, errorHandler, rates) {
 
     // subFrameRate is ignored per IMSC1 specification
 
@@ -1723,7 +1734,7 @@ function extractFrameAndTickRate(node, errorHandler) {
 
     // initial value
 
-    let fps = 30;
+    let fps = integer(30);
 
     // match variable
 
@@ -1737,7 +1748,7 @@ function extractFrameAndTickRate(node, errorHandler) {
 
         if (m !== null) {
 
-            fps = parseInt(m[1]);
+            fps = integer(m[1]);
 
         } else {
 
@@ -1752,7 +1763,8 @@ function extractFrameAndTickRate(node, errorHandler) {
 
     // initial value
 
-    let frm = 1;
+    let numerator = ONE;
+    let denominator = ONE;
 
     if (frm_attr !== null) {
 
@@ -1762,7 +1774,8 @@ function extractFrameAndTickRate(node, errorHandler) {
 
         if (m !== null) {
 
-            frm = parseInt(m[1]) / parseInt(m[2]);
+            numerator = integer(m[1]);
+            denominator = integer(m[2]);
 
         } else {
 
@@ -1771,11 +1784,11 @@ function extractFrameAndTickRate(node, errorHandler) {
 
     }
 
-    const efps = frm * fps;
+    const efps = fraction(fps * numerator, denominator);
 
     // extract tick rate
 
-    let tr = 1;
+    let tr = fraction(ONE, ONE);
 
     const trattr = findAttribute(node, ns_ttp, "tickRate");
 
@@ -1792,7 +1805,7 @@ function extractFrameAndTickRate(node, errorHandler) {
 
         if (m !== null) {
 
-            tr = parseInt(m[1]);
+            tr = fraction(integer(m[1]), ONE);
 
         } else {
 
@@ -1801,7 +1814,8 @@ function extractFrameAndTickRate(node, errorHandler) {
 
     }
 
-    return { effectiveFrameRate: efps, tickRate: tr };
+    rates.effectiveFrameRate = efps;
+    rates.tickRate = tr;
 
 }
 
@@ -1841,75 +1855,116 @@ function extractExtent(node, errorHandler) {
 
 }
 
+/* TTML offsets are non-negative fractions. Use ordinary numbers for non-finite
+ * values and, on engines without BigInt, beyond the safe integer range. */
+const integer = typeof BigInt === "function" ? BigInt : Number;
+const ONE = integer(1);
+const ZERO = { num: integer(0), den: ONE };
+const MAX_SAFE_INT = 9007199254740991;
+const UNITS_PER_SECOND = {
+    h: { num: ONE, den: integer(3600) },
+    m: { num: ONE, den: integer(60) },
+    s: { num: ONE, den: ONE },
+    ms: { num: integer(1000), den: ONE },
+};
+
+function gcd(a, b) {
+    while (b) {
+        const r = a % b;
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+function fraction(num, den) {
+    if (!den || (integer === Number && !(num <= MAX_SAFE_INT && den <= MAX_SAFE_INT))) {
+        return Number(num) / Number(den);
+    }
+    const g = gcd(num, den);
+    return { num: num / g, den: den / g };
+}
+
+function addTime(a, b) {
+    if (typeof a !== "object" || typeof b !== "object") return seconds(a) + seconds(b);
+    if (!a.num) return b;
+    if (!b.num) return a;
+    const g = gcd(a.den, b.den);
+    return fraction(a.num * (b.den / g) + b.num * (a.den / g), a.den * (b.den / g));
+}
+
+function selectTime(a, b, select) {
+    if (typeof a !== "object" || typeof b !== "object") return select(seconds(a), seconds(b));
+    const left = a.num * b.den;
+    const right = b.num * a.den;
+    if (select === Math.min) return left < right ? a : b;
+    return left > right ? a : b;
+}
+
 /**
- * @param {number} tickRate
- * @param {number} effectiveFrameRate
- * @param {string} str
- * @returns {number | null}
+ * Round only at the public number boundary.
+ * @returns {number}
  */
-function parseTimeExpression(tickRate, effectiveFrameRate, str) {
-
-    const CLOCK_TIME_FRACTION_RE = /^(\d{2,}):(\d\d):(\d\d(?:\.\d+)?)$/;
-    const CLOCK_TIME_FRAMES_RE = /^(\d{2,}):(\d\d):(\d\d):(\d{2,})$/;
-    const OFFSET_FRAME_RE = /^(\d+(?:\.\d+)?)f$/;
-    const OFFSET_TICK_RE = /^(\d+(?:\.\d+)?)t$/;
-    const OFFSET_MS_RE = /^(\d+(?:\.\d+)?)ms$/;
-    const OFFSET_S_RE = /^(\d+(?:\.\d+)?)s$/;
-    const OFFSET_H_RE = /^(\d+(?:\.\d+)?)h$/;
-    const OFFSET_M_RE = /^(\d+(?:\.\d+)?)m$/;
-    let m;
-    let r = null;
-    if ((m = OFFSET_FRAME_RE.exec(str)) !== null) {
-
-        if (effectiveFrameRate !== null) {
-
-            r = parseFloat(m[1]) / effectiveFrameRate;
-        }
-
-    } else if ((m = OFFSET_TICK_RE.exec(str)) !== null) {
-
-        if (tickRate !== null) {
-
-            r = parseFloat(m[1]) / tickRate;
-        }
-
-    } else if ((m = OFFSET_MS_RE.exec(str)) !== null) {
-
-        r = parseFloat(m[1]) / 1000.0;
-
-    } else if ((m = OFFSET_S_RE.exec(str)) !== null) {
-
-        r = parseFloat(m[1]);
-
-    } else if ((m = OFFSET_H_RE.exec(str)) !== null) {
-
-        r = parseFloat(m[1]) * 3600.0;
-
-    } else if ((m = OFFSET_M_RE.exec(str)) !== null) {
-
-        r = parseFloat(m[1]) * 60.0;
-
-    } else if ((m = CLOCK_TIME_FRACTION_RE.exec(str)) !== null) {
-
-        r = parseInt(m[1]) * 3600 +
-            parseInt(m[2]) * 60 +
-            parseFloat(m[3]);
-
-    } else if ((m = CLOCK_TIME_FRAMES_RE.exec(str)) !== null) {
-
-        /* this assumes that HH:MM:SS is a clock-time-with-fraction */
-
-        if (effectiveFrameRate !== null) {
-
-            r = parseInt(m[1]) * 3600 +
-                parseInt(m[2]) * 60 +
-                parseInt(m[3]) +
-                (m[4] === null ? 0 : parseInt(m[4]) / effectiveFrameRate);
-        }
-
+function seconds(time) {
+    if (typeof time !== "object") return time;
+    let { num, den } = time;
+    if (num <= MAX_SAFE_INT && den <= MAX_SAFE_INT) {
+        return Number(num) / Number(den);
     }
 
-    return r;
+    /* Align the quotient to 53 significant bits, then round ties to even.
+     * Subnormals have a fixed spacing of 2^-1074. */
+    let exponent = num.toString(2).length - den.toString(2).length;
+    if (exponent >= 0 ? num < (den << BigInt(exponent)) : (num << BigInt(-exponent)) < den) {
+        exponent--;
+    }
+    const shift = Math.max(exponent - 52, -1074);
+    if (shift > 0) den <<= BigInt(shift);
+    else num <<= BigInt(-shift);
+    let quotient = num / den;
+    const twiceRemainder = (num % den) * BigInt(2);
+    if (twiceRemainder > den || (twiceRemainder === den && (quotient & ONE))) quotient++;
+    return Number(quotient) * Math.pow(2, shift);
+}
+
+function offsetTime(str, unit, rates) {
+    let rate = UNITS_PER_SECOND[unit];
+    if (unit === "f") rate = rates.effectiveFrameRate;
+    if (unit === "t") rate = rates.tickRate;
+    if (rate === null) return null;
+    if (typeof rate !== "object") return Number(str) / rate;
+
+    const parts = str.split(".");
+    const digits = (parts[1] || "").replace(/0+$/, "");
+    const num = integer(parts[0] + digits) * rate.den;
+    const den = integer("1" + digits.replace(/\d/g, "0")) * rate.num;
+    if (integer === Number && (num > MAX_SAFE_INT || den > MAX_SAFE_INT)) {
+        return Number(str) * rate.den / rate.num;
+    }
+    return fraction(num, den);
+}
+
+function parseTimeExpression(doc, str) {
+    const rates = doc._rates || doc;
+    const offset = /^(\d+(?:\.\d+)?)(ms|[ftsmh])$/.exec(str);
+    let time;
+    if (offset) {
+        time = offsetTime(offset[1], offset[2], rates);
+    } else {
+        const clock = /^(\d{2,}):(\d\d):(\d\d)(?:(\.\d+)|:(\d{2,}))?$/.exec(str);
+        if (!clock) return null;
+        const minutes = integer(clock[1]) * integer(60) + integer(clock[2]);
+        const secs = offsetTime(clock[3] + (clock[4] || ""), "s", rates);
+        time = addTime(fraction(minutes * integer(60), ONE), secs);
+        if (clock[5]) {
+            const frames = offsetTime(clock[5], "f", rates);
+            if (frames === null) return null;
+            time = addTime(time, frames);
+        }
+    }
+
+    /* TimedMixin can also be initialized directly, outside fromParser. */
+    return doc._rates || time === null ? time : seconds(time);
 }
 
 /**
@@ -1917,7 +1972,6 @@ function parseTimeExpression(tickRate, effectiveFrameRate, str) {
  * @param {Node} parent
  * @param {Node} node
  * @param {ErrorHandler} errorHandler
- * @returns {{explicit_begin: number, explicit_end: number, explicit_dur: number}}
  */
 function processTiming(doc, parent, node, errorHandler) {
 
@@ -1927,7 +1981,7 @@ function processTiming(doc, parent, node, errorHandler) {
 
     if (node && "begin" in node.attributes) {
 
-        explicit_begin = parseTimeExpression(doc.tickRate, doc.effectiveFrameRate, node.attributes.begin.value);
+        explicit_begin = parseTimeExpression(doc, node.attributes.begin.value);
 
         if (explicit_begin === null) {
 
@@ -1943,7 +1997,7 @@ function processTiming(doc, parent, node, errorHandler) {
 
     if (node && "dur" in node.attributes) {
 
-        explicit_dur = parseTimeExpression(doc.tickRate, doc.effectiveFrameRate, node.attributes.dur.value);
+        explicit_dur = parseTimeExpression(doc, node.attributes.dur.value);
 
         if (explicit_dur === null) {
 
@@ -1959,7 +2013,7 @@ function processTiming(doc, parent, node, errorHandler) {
 
     if (node && "end" in node.attributes) {
 
-        explicit_end = parseTimeExpression(doc.tickRate, doc.effectiveFrameRate, node.attributes.end.value);
+        explicit_end = parseTimeExpression(doc, node.attributes.end.value);
 
         if (explicit_end === null) {
 
